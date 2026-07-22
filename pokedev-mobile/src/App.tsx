@@ -1,201 +1,146 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
-import { EditorState } from '@codemirror/state';
-import { EditorView, keymap, lineNumbers } from '@codemirror/view';
-import { defaultKeymap } from '@codemirror/commands';
-import { javascript } from '@codemirror/lang-javascript';
-import { oneDark } from '@codemirror/theme-one-dark';
-import { CapacitorHttp } from '@capacitor/core';
+import { useEffect, useRef, useState, Component } from 'react';
+import type { ErrorInfo, ReactNode } from 'react';
 
-const API_URL = 'http://100.96.106.122:8080/api';
+const WS_URL = 'ws://100.96.106.122:8080/ws/terminal';
 
-interface FileItem {
-  name: string;
-  path: string;
-  is_dir: boolean;
+// Error Boundary to prevent full screen whiteouts on UI rendering crashes
+class TabErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; error: Error | null }> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    console.error("TabErrorBoundary caught an error:", error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div style={{ padding: '20px', color: '#ff6b6b', background: '#1e1e1e', height: '100%', fontFamily: 'monospace', fontSize: '12px', overflow: 'auto' }}>
+          <h3>⚠️ View Rendering Error</h3>
+          <p>{this.state.error?.toString()}</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export default function App() {
-  const editorRef = useRef<HTMLDivElement>(null);
-  const viewRef = useRef<EditorView | null>(null);
-  
-  const [currentPath, setCurrentPath] = useState('/root');
-  const [files, setFiles] = useState<FileItem[]>([]);
-  const [activeFile, setActiveFile] = useState('');
-  const [status, setStatus] = useState('Idle');
+  const [terminalOutput, setTerminalOutput] = useState<string>('✔ Connected to Pokedev Terminal Daemon\r\n');
+  const [commandInput, setCommandInput] = useState('');
+  const wsRef = useRef<WebSocket | null>(null);
+  const terminalScrollRef = useRef<HTMLDivElement>(null);
+  const outputScreenRef = useRef<HTMLDivElement>(null);
 
-  // Fetch directory listing safely
-  const fetchDirectory = useCallback(async (path: string) => {
-    try {
-      setStatus('Loading...');
-      const response = await CapacitorHttp.get({
-        url: `${API_URL}/files?path=${encodeURIComponent(path)}`
-      });
+  // Function to calculate and send terminal size dimensions (cols x rows)
+  const sendResizeMessage = () => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    if (!outputScreenRef.current) return;
 
-      if (response.status === 200 && Array.isArray(response.data)) {
-        setFiles(response.data);
-        setCurrentPath(path);
-        setStatus('Idle');
-      } else {
-        setStatus('Access denied');
-      }
-    } catch (err: any) {
-      console.error("CAPACITOR HTTP ERROR:", err);
-      setStatus('Permission denied');
-    }
-  }, []);
+    const container = outputScreenRef.current;
+    const width = container.clientWidth;
+    const height = container.clientHeight;
 
-  // Fetch file content for CodeMirror
-  const loadFileContent = async (filePath: string) => {
-    try {
-      setStatus(`Loading...`);
-      const response = await CapacitorHttp.get({
-        url: `${API_URL}/file/read?path=${encodeURIComponent(filePath)}`
-      });
-      
-      const fileContent = response.data.content || response.data;
-      const textToInsert = typeof fileContent === 'string' ? fileContent : JSON.stringify(fileContent, null, 2);
+    // Approximate character cell dimensions for a 12px monospace font
+    const charWidth = 7.2;
+    const charHeight = 16;
 
-      if (viewRef.current) {
-        viewRef.current.dispatch({
-          changes: { from: 0, to: viewRef.current.state.doc.length, insert: textToInsert }
-        });
-      }
-      setActiveFile(filePath);
-      setStatus('Ready');
-    } catch (err: any) {
-      setStatus('Error loading file');
-    }
+    const cols = Math.max(20, Math.floor(width / charWidth));
+    const rows = Math.max(5, Math.floor(height / charHeight));
+
+    // Send the resize control sequence expected by standard PTY daemons (e.g. JSON or escape payload)
+    const resizePayload = JSON.stringify({ type: 'resize', cols, rows });
+    wsRef.current.send(resizePayload);
   };
 
-  // Save file content back to backend
-  const saveFile = async () => {
-    if (!viewRef.current || !activeFile) return;
-    try {
-      setStatus('Saving...');
-      const content = viewRef.current.state.doc.toString();
-      await CapacitorHttp.post({
-        url: `${API_URL}/file/write`,
-        headers: { 'Content-Type': 'application/json' },
-        data: { path: activeFile, content }
-      });
-      setStatus('Saved');
-    } catch (err: any) {
-      setStatus('Error saving');
-    }
-  };
-
-  // Initial load
+  // Connect WebSocket for Native Terminal on mount
   useEffect(() => {
-    fetchDirectory('/root');
-  }, [fetchDirectory]);
+    const ws = new WebSocket(WS_URL);
+    wsRef.current = ws;
 
-  // Initialize CodeMirror with line numbers and full-bleed layout extensions
-  useEffect(() => {
-    if (!editorRef.current) return;
+    ws.onopen = () => {
+      // Send initial dimensions once connected
+      sendResizeMessage();
+    };
 
-    const startState = EditorState.create({
-      doc: '// Select a file from the sidebar to edit',
-      extensions: [
-        keymap.of(defaultKeymap), 
-        javascript(), 
-        oneDark,
-        lineNumbers(), // <-- Enabled line numbers gutter
-        EditorView.lineWrapping, 
-        EditorView.theme({
-          "&": { 
-            height: "100%", 
-            fontSize: "13px",
-            textAlign: "left"
-          },
-          ".cm-scroller": { 
-            overflow: "auto", 
-            height: "100%",
-            fontFamily: "Menlo, Monaco, Consolas, 'Courier New', monospace"
-          },
-          ".cm-content": {
-            caretColor: "#aeafad"
-          },
-          ".cm-gutters": {
-            backgroundColor: "#1e1e1e",
-            color: "#858585",
-            border: "none"
-          },
-          "&.cm-focused": {
-            outline: "none"
-          }
-        })
-      ],
-    });
+    ws.onmessage = (event) => {
+      setTerminalOutput(prev => prev + event.data);
+      if (terminalScrollRef.current) {
+        terminalScrollRef.current.scrollTop = terminalScrollRef.current.scrollHeight;
+      }
+    };
 
-    const view = new EditorView({
-      state: startState,
-      parent: editorRef.current,
-    });
+    ws.onerror = () => {
+      setTerminalOutput(prev => prev + '\r\n❌ WebSocket Error encountered\r\n');
+    };
 
-    viewRef.current = view;
+    ws.onclose = () => {
+      setTerminalOutput(prev => prev + '\r\n⚠️ Terminal session closed.\r\n');
+    };
+
+    // Listen to window resize events to update the PTY dimensions dynamically
+    const handleWindowResize = () => {
+      sendResizeMessage();
+    };
+    window.addEventListener('resize', handleWindowResize);
 
     return () => {
-      view.destroy();
+      window.removeEventListener('resize', handleWindowResize);
+      ws.close();
     };
   }, []);
 
+  const sendCommand = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    
+    wsRef.current.send(commandInput + '\n');
+    setTerminalOutput(prev => prev + '$ ' + commandInput + '\r\n');
+    setCommandInput('');
+    
+    if (terminalScrollRef.current) {
+      terminalScrollRef.current.scrollTop = terminalScrollRef.current.scrollHeight;
+    }
+  };
+
   return (
-    <div style={{ display: 'flex', width: '100vw', height: '100vh', background: '#1e1e1e', color: '#fff', fontFamily: 'sans-serif', overflow: 'hidden', position: 'fixed', top: 0, left: 0 }}>
-      {/* File Tree Sidebar */}
-      <div style={{ width: '260px', minWidth: '260px', borderRight: '1px solid #333', display: 'flex', flexDirection: 'column', background: '#252526' }}>
-        <div style={{ padding: '8px', background: '#2d2d2d', borderBottom: '1px solid #333', fontSize: '12px', wordBreak: 'break-all' }}>
-          <strong>Path:</strong> {currentPath}
-          {currentPath !== '/' && (
-            <button 
-              onClick={() => {
-                const parent = currentPath.substring(0, currentPath.lastIndexOf('/')) || '/';
-                fetchDirectory(parent);
-              }}
-              style={{ display: 'block', marginTop: '6px', fontSize: '11px', padding: '4px 8px', background: '#0e639c', color: '#fff', border: 'none', borderRadius: '3px', cursor: 'pointer' }}
-            >
-              ⬅ Back Up
-            </button>
-          )}
-        </div>
-        <div style={{ flex: 1, overflowY: 'auto', padding: '4px' }}>
-          {files.map((file) => (
-            <div
-              key={file.path}
-              onClick={() => {
-                if (file.is_dir) {
-                  fetchDirectory(file.path);
-                } else {
-                  loadFileContent(file.path);
-                }
-              }}
-              style={{
-                padding: '6px 8px',
-                cursor: 'pointer',
-                borderRadius: '3px',
-                background: activeFile === file.path ? '#37373d' : 'transparent',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-                fontSize: '12px'
-              }}
-            >
-              <span>{file.is_dir ? '📁' : '📄'}</span>
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file.name}</span>
-            </div>
-          ))}
-        </div>
+    <div style={{ display: 'flex', flexDirection: 'column', width: '100vw', height: '100vh', background: '#1e1e1e', color: '#fff', fontFamily: 'sans-serif', overflow: 'hidden', position: 'fixed', top: 0, left: 0, boxSizing: 'border-box' }}>
+      {/* Top Header Bar */}
+      <div style={{ height: '40px', minHeight: '40px', background: '#252526', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 12px', borderBottom: '1px solid #333', flexShrink: 0 }}>
+        <span style={{ fontSize: '12px', color: '#fff', fontWeight: 'bold' }}>💻 Pokedev Full Terminal</span>
+        <span style={{ fontSize: '11px', color: '#888' }}>Daemon Active</span>
       </div>
 
-      {/* Editor Main Pane */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#1e1e1e' }}>
-        <div style={{ height: '35px', padding: '0 10px', background: '#2d2d2d', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #333' }}>
-          <span style={{ fontSize: '12px', color: '#9cdcfe', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '60%' }}>{activeFile || 'No file selected'}</span>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-            <span style={{ fontSize: '11px', color: '#888' }}>{status}</span>
-            <button onClick={saveFile} disabled={!activeFile} style={{ padding: '3px 10px', fontSize: '11px', background: activeFile ? '#0e639c' : '#444', color: '#fff', border: 'none', borderRadius: '3px', cursor: activeFile ? 'pointer' : 'default' }}>Save</button>
+      {/* Main Terminal View Container */}
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#1e1e1e', height: 'calc(100vh - 40px)', width: '100%' }}>
+        <TabErrorBoundary>
+          <div ref={outputScreenRef} style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', padding: '6px', overflow: 'hidden', background: '#1e1e1e', boxSizing: 'border-box' }}>
+            <div style={{ background: '#2d2d2d', padding: '6px 10px', fontSize: '11px', color: '#ce9178', borderBottom: '1px solid #333', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderRadius: '4px 4px 0 0', flexShrink: 0 }}>
+              <span>🔌 <strong>Stream:</strong> Websocket Connected</span>
+            </div>
+            {/* Scrollable Output Screen */}
+            <div ref={terminalScrollRef} style={{ flex: 1, background: '#111', padding: '10px', overflowY: 'auto', fontFamily: 'monospace', fontSize: '12px', color: '#4ec9b0', whiteSpace: 'pre-wrap', textAlign: 'left', minHeight: 0 }}>
+              {terminalOutput}
+            </div>
+            {/* Input Form Bar */}
+            <form onSubmit={sendCommand} style={{ display: 'flex', background: '#252526', padding: '6px', borderTop: '1px solid #333', flexShrink: 0, gap: '6px' }}>
+              <input
+                type="text"
+                value={commandInput}
+                onChange={(e) => setCommandInput(e.target.value)}
+                placeholder="Type command..."
+                style={{ flex: 1, background: '#1e1e1e', border: '1px solid #444', color: '#fff', padding: '6px 8px', borderRadius: '3px', fontSize: '12px', outline: 'none' }}
+              />
+              <button type="submit" style={{ padding: '6px 12px', background: '#0e639c', color: '#fff', border: 'none', borderRadius: '3px', fontSize: '12px', cursor: 'pointer' }}>Send</button>
+            </form>
           </div>
-        </div>
-        <div ref={editorRef} style={{ flex: 1, width: '100%', overflow: 'hidden', textAlign: 'left' }} />
+        </TabErrorBoundary>
       </div>
     </div>
   );

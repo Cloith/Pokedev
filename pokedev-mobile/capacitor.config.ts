@@ -1,11 +1,15 @@
-import { CapacitorConfig } from '@capacitor/cli';
+import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
-  appId: 'com.example.mobileide',
+  appId: 'com.pokedev.mobile',
   appName: 'Pokedev',
   webDir: 'dist',
   server: {
+    androidScheme: 'http',
     cleartext: true
+  },
+  android: {
+    allowMixedContent: true
   }
 };
 

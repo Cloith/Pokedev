@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">MobileIDE</string>
-    <string name="title_activity_main">MobileIDE</string>
-    <string name="package_name">com.example.mobileide</string>
-    <string name="custom_url_scheme">com.example.mobileide</string>
+    <string name="app_name">Pokedev</string>
+    <string name="title_activity_main">Pokedev</string>
+    <string name="package_name">com.example.pokedev</string>
+    <string name="custom_url_scheme">com.example.pokedev</string>
 </resources>
